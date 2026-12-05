@@ -311,30 +311,47 @@ static char *check_destination(const char *base_cwd, const char *relative) {
     return full;
 }
 
-static void copy_node_data(Archive *ar, const char *real_path, json_t *node, FILE *out) {
+/* NULL means that a companion file or its directory does not exist. */
+static FILE *open_unpacked_file(const Archive *ar, const char *real_path) {
+    char *unpacked_dir, *real_base = NULL, *raw_src = NULL, *real_src = NULL;
+    FILE *src = NULL;
+    if (asprintf(&unpacked_dir, "%s.unpacked", ar->path) < 0) die("OOM");
+    real_base = realpath(unpacked_dir, NULL);
+    if (!real_base) {
+        if (errno == ENOENT) goto done;
+        die("Cannot resolve unpacked directory '%s': %s", unpacked_dir, strerror(errno));
+    }
+    if (asprintf(&raw_src, "%s/%s", real_base, real_path) < 0) die("OOM");
+    real_src = realpath(raw_src, NULL);
+    if (!real_src) {
+        if (errno == ENOENT) goto done;
+        die("Cannot resolve unpacked file '%s': %s", raw_src, strerror(errno));
+    }
+
+    size_t blen = strlen(real_base);
+    if (strncmp(real_src, real_base, blen) != 0 ||
+        (real_src[blen] != '/' && real_src[blen] != '\0'))
+        die("Unpacked file escapes directory: %s", real_path);
+
+    src = fopen(real_src, "rb");
+    if (!src && errno != ENOENT) die("Open '%s': %s", real_src, strerror(errno));
+
+done:
+    free(real_src);
+    free(raw_src);
+    free(real_base);
+    free(unpacked_dir);
+    return src;
+}
+
+static void copy_node_data(Archive *ar, const char *real_path, json_t *node,
+                           FILE *unpacked, FILE *out) {
     uint64_t remaining = node_size(node);
-    FILE *src = ar->fp;
-    bool close_src = false;
+    FILE *src = unpacked ? unpacked : ar->fp;
 
-    if (json_is_true(json_object_get(node, "unpacked"))) {
-        char *unpacked_dir, *raw_src;
-        if (asprintf(&unpacked_dir, "%s.unpacked", ar->path) < 0) die("OOM");
-        char *real_base = realpath(unpacked_dir, NULL);
-        if (!real_base) die("Missing unpacked dir: %s", unpacked_dir);
-        if (asprintf(&raw_src, "%s/%s", real_base, real_path) < 0) die("OOM");
-        char *real_src = realpath(raw_src, NULL);
-        if (!real_src) die("Missing unpacked file: %s", raw_src);
-
-        size_t blen = strlen(real_base);
-        if (strncmp(real_src, real_base, blen) != 0 ||
-            (real_src[blen] != '/' && real_src[blen] != '\0'))
-            die("Unpacked file escapes directory: %s", real_path);
-
-        src = fopen(real_src, "rb");
-        if (!src) die("Open '%s': %s", real_src, strerror(errno));
-        close_src = true;
-        free(real_src); free(raw_src); free(real_base); free(unpacked_dir);
-    } else {
+    if (!unpacked) {
+        if (json_is_true(json_object_get(node, "unpacked")))
+            die("Missing unpacked file: %s", real_path);
         json_t *off_val = json_object_get(node, "offset");
         if (!json_is_string(off_val)) die("Invalid offset: %s", real_path);
         const char *off_str = json_string_value(off_val);
@@ -353,7 +370,7 @@ static void copy_node_data(Archive *ar, const char *real_path, json_t *node, FIL
         remaining -= to_read;
     }
     free(buf);
-    if (close_src) fclose(src);
+    if (unpacked) fclose(unpacked);
 }
 typedef struct {
     char *target;
@@ -461,7 +478,7 @@ static char **read_response_lines(const char *list_file, size_t *out_count) {
     return lines;
 }
 
-static void cmd_extract(const char *archive_path, const char *list_file,
+static int cmd_extract(const char *archive_path, const char *list_file,
                         const char *raw_root, bool flat) {
     Archive *ar = archive_open(archive_path);
     char cwd_buf[PATH_MAX];
@@ -503,11 +520,24 @@ static void cmd_extract(const char *archive_path, const char *list_file,
 
     if (plan.count == 0) die("No entries selected");
 
+    size_t missing_unpacked = 0;
+    size_t extracted = 0;
     for (size_t i = 0; i < plan.count; i++) {
         ExtractItem *it = &plan.items[i];
         if (json_is_object(json_object_get(it->node, "files"))) {
             mkdir_p(it->target);
         } else {
+            FILE *unpacked = NULL;
+            if (json_is_true(json_object_get(it->node, "unpacked"))) {
+                unpacked = open_unpacked_file(ar, it->real);
+                if (!unpacked) {
+                    if (++missing_unpacked <= 5)
+                        fprintf(stderr, "far2l-asar: missing unpacked file: %s\n", it->real);
+                    free(it->target);
+                    free(it->real);
+                    continue;
+                }
+            }
             char *pdir = parent_dir(it->target);
             mkdir_p(pdir);
 
@@ -518,7 +548,7 @@ static void cmd_extract(const char *archive_path, const char *list_file,
 
             FILE *out = fdopen(tfd, "wb");
             if (!out) { close(tfd); unlink(tmp_tmpl); die("fdopen failed"); }
-            copy_node_data(ar, it->real, it->node, out);
+            copy_node_data(ar, it->real, it->node, unpacked, out);
             mode_t mode = json_is_true(json_object_get(it->node, "executable")) ? 0755 : 0644;
             fchmod(fileno(out), mode);
             fflush(out);
@@ -531,6 +561,7 @@ static void cmd_extract(const char *archive_path, const char *list_file,
             }
             free(tmp_tmpl);
             free(pdir);
+            ++extracted;
         }
         free(it->target);
         free(it->real);
@@ -538,7 +569,11 @@ static void cmd_extract(const char *archive_path, const char *list_file,
     free(plan.items);
     free(root);
     free(base_cwd);
+    if (missing_unpacked)
+        fprintf(stderr, "far2l-asar: extracted %zu file(s); skipped %zu missing unpacked file(s) in '%s.unpacked'\n",
+                extracted, missing_unpacked, ar->path);
     archive_close(ar);
+    return missing_unpacked ? 2 : 0;
 }
 /* Встроенная реализация SHA-256 (FIPS 180-4) без зависимости от OpenSSL */
 typedef struct {
@@ -973,7 +1008,7 @@ static void write_entries_data(Archive *old_ar, json_t *node, const char *prefix
             if (!cm) {
                 json_t *old_node = find_old_node(old_ar->header, vpath);
                 if (!old_node) die("Internal error: missing old node for %s", vpath);
-                copy_node_data(old_ar, vpath, old_node, target);
+                copy_node_data(old_ar, vpath, old_node, NULL, target);
             } else {
                 FILE *in = fopen(cm->src_path, "rb");
                 if (!in) die("Cannot read '%s': %s", cm->src_path, strerror(errno));
@@ -1242,7 +1277,7 @@ int main(int argc, char **argv) {
         cmd_list(archive);
     } else if (strcmp(cmd, "extract") == 0) {
         if (!list_file) die("extract requires --list");
-        cmd_extract(archive, list_file, root, flat);
+        return cmd_extract(archive, list_file, root, flat);
     } else if (strcmp(cmd, "add") == 0) {
         if (!list_file) die("add requires --list");
         cmd_add(archive, list_file, root);

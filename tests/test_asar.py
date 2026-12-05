@@ -148,6 +148,45 @@ class TestFar2lAsar(unittest.TestCase):
         self.assertTrue(hdr["files"]["native.node"].get("unpacked"))
         self.assertEqual((unpacked_dir / "native.node").read_bytes(), b"NEW_BINARY_DATA")
 
+    def test_extract_with_missing_unpacked_files(self):
+        archive = self.root / "partial.asar"
+        companion = self.root / "partial.asar.unpacked"
+        files = {
+            "missing.node": {"size": 5, "unpacked": True},
+            "available.node": {"size": 3, "unpacked": True},
+            "index.js": {"size": 4, "offset": "0"},
+        }
+        metadata = json.dumps({"files": files}, separators=(",", ":")).encode("utf-8")
+        payload_size = (4 + len(metadata) + 3) & ~3
+        preamble = struct.pack("<4I", 4, payload_size + 4, payload_size, len(metadata))
+        archive.write_bytes(preamble + metadata + b"\x00" * (payload_size - 4 - len(metadata)) + b"CODE")
+        listing = self.make_list_file(["*"])
+
+        output = self.root / "no_sidecar"
+        output.mkdir()
+        result = self.run_bin("extract", archive, "--list", listing, cwd=output, expect_ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("skipped 2 missing unpacked", result.stderr)
+        self.assertEqual(list(output.iterdir()), [output / "index.js"])
+        self.assertEqual((output / "index.js").read_bytes(), b"CODE")
+
+        companion.mkdir()
+        (companion / "available.node").write_bytes(b"BIN")
+        output = self.root / "partial_sidecar"
+        output.mkdir()
+        result = self.run_bin("extract", archive, "--list", listing, cwd=output, expect_ok=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("missing.node", result.stderr)
+        self.assertIn("skipped 1 missing unpacked", result.stderr)
+        self.assertEqual(
+            sorted(path.name for path in output.iterdir()), ["available.node", "index.js"]
+        )
+        self.assertEqual((output / "available.node").read_bytes(), b"BIN")
+
+        (companion / "missing.node").write_bytes(b"FOUND")
+        self.run_bin("extract", archive, "--list", listing, cwd=output)
+        self.assertEqual((output / "missing.node").read_bytes(), b"FOUND")
+
     def test_05_security_checks(self):
         src = self.root / "sec"
         (src / "dir").mkdir(parents=True)
