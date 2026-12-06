@@ -107,6 +107,56 @@ class TestFar2lAsar(unittest.TestCase):
         baks = list(self.root.glob("replace.asar.bak-*"))
         self.assertEqual(baks, [], f"Найдены неудалённые бэкапы: {baks}")
 
+    def test_replace_preserves_shared_packed_data(self):
+        archive = self.root / "deduplicated.asar"
+        shared = b"original shared data"
+        payload = shared + b"old"
+        contents = {
+            "files": {
+                "a.bin": {"size": len(shared), "offset": "0", "executable": True},
+                "b.bin": {"size": len(shared), "offset": "000"},
+                "folder": {"files": {"c.bin": {"size": len(shared), "offset": "0"}}},
+                "edit.txt": {"size": 3, "offset": str(len(shared))},
+            }
+        }
+        raw = json.dumps(contents, separators=(",", ":")).encode("utf-8")
+        padding = b"\x00" * (-len(raw) % 4)
+        payload_size = 4 + len(raw) + len(padding)
+        archive.write_bytes(
+            struct.pack("<4I", 4, payload_size + 4, payload_size, len(raw))
+            + raw + padding + payload
+        )
+
+        src = self.root / "src"
+        src.mkdir()
+        (src / "edit.txt").write_bytes(b"new")
+        self.run_bin("add", archive, "--list", self.make_list_file(["edit.txt"]), cwd=src)
+        files = read_asar_header(archive)["files"]
+        self.assertEqual(files["a.bin"]["offset"], files["b.bin"]["offset"])
+        self.assertEqual(files["a.bin"]["offset"], files["folder"]["files"]["c.bin"]["offset"])
+        first_data = archive.read_bytes()
+        header_size = struct.unpack_from("<I", first_data, 4)[0]
+        self.assertEqual(first_data[8 + header_size:], shared + b"new")
+
+        replacement = b"x" * len(shared)
+        (src / "a.bin").write_bytes(replacement)
+        (src / "a.bin").chmod(0o755)
+        self.run_bin("add", archive, "--list", self.make_list_file(["a.bin"]), cwd=src)
+        files = read_asar_header(archive)["files"]
+        self.assertNotEqual(files["a.bin"]["offset"], files["b.bin"]["offset"])
+        self.assertEqual(files["b.bin"]["offset"], files["folder"]["files"]["c.bin"]["offset"])
+        self.assertTrue(files["a.bin"]["executable"])
+        second_data = archive.read_bytes()
+        header_size = struct.unpack_from("<I", second_data, 4)[0]
+        self.assertEqual(second_data[8 + header_size:], replacement + shared + b"new")
+
+        out = self.root / "extracted"
+        out.mkdir()
+        self.run_bin("extract", archive, "--list", self.make_list_file(["*"]), cwd=out)
+        self.assertEqual((out / "a.bin").read_bytes(), replacement)
+        self.assertEqual((out / "b.bin").read_bytes(), shared)
+        self.assertEqual((out / "folder" / "c.bin").read_bytes(), shared)
+
     def test_03_root_and_flat_extract(self):
         src = self.root / "src"
         (src / "sub" / "nested").mkdir(parents=True)

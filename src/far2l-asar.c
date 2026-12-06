@@ -344,6 +344,17 @@ done:
     return src;
 }
 
+static uint64_t node_offset(json_t *node, const char *name) {
+    const char *offset = json_string_value(json_object_get(node, "offset"));
+    if (!offset || !*offset) die("Invalid offset: %s", name);
+    for (const char *p = offset; *p; p++)
+        if (*p < '0' || *p > '9') die("Invalid offset digits: %s", name);
+    errno = 0;
+    uint64_t value = strtoull(offset, NULL, 10);
+    if (errno == ERANGE) die("Invalid offset: %s", name);
+    return value;
+}
+
 static void copy_node_data(Archive *ar, const char *real_path, json_t *node,
                            FILE *unpacked, FILE *out) {
     uint64_t remaining = node_size(node);
@@ -352,14 +363,12 @@ static void copy_node_data(Archive *ar, const char *real_path, json_t *node,
     if (!unpacked) {
         if (json_is_true(json_object_get(node, "unpacked")))
             die("Missing unpacked file: %s", real_path);
-        json_t *off_val = json_object_get(node, "offset");
-        if (!json_is_string(off_val)) die("Invalid offset: %s", real_path);
-        const char *off_str = json_string_value(off_val);
-        for (const char *p = off_str; *p; p++)
-            if (*p < '0' || *p > '9') die("Invalid offset digits: %s", real_path);
-        uint64_t pos = ar->data_offset + strtoull(off_str, NULL, 10);
-        if (pos + remaining > ar->length) die("File exceeds ASAR: %s", real_path);
-        if (fseeko(src, (off_t)pos, SEEK_SET) != 0) die("fseeko: %s", strerror(errno));
+        uint64_t off = node_offset(node, real_path);
+        if (ar->data_offset > ar->length || off > ar->length - ar->data_offset ||
+            remaining > ar->length - ar->data_offset - off)
+            die("File exceeds ASAR: %s", real_path);
+        uint64_t pos = ar->data_offset + off;
+        if (pos > INT64_MAX || fseeko(src, (off_t)pos, SEEK_SET) != 0) die("fseeko: %s", strerror(errno));
     }
 
     uint8_t *buf = xmalloc(CHUNK_SIZE);
@@ -932,19 +941,35 @@ static json_t *ensure_parent_dir(json_t *header, const char *full_name, bool *ou
     return json_object_get(curr, "files");
 }
 
-static void assign_offsets(json_t *node, uint64_t *pos) {
+static void assign_offsets(json_t *node, uint64_t *pos, json_t *shared_offsets) {
     json_t *files = json_object_get(node, "files");
     if (!json_is_object(files)) return;
     const char *key;
     json_t *child;
     json_object_foreach(files, key, child) {
         if (json_is_object(json_object_get(child, "files"))) {
-            assign_offsets(child, pos);
+            assign_offsets(child, pos, shared_offsets);
         } else if (!json_object_get(child, "link") && !json_is_true(json_object_get(child, "unpacked"))) {
+            uint64_t size = node_size(child);
+            json_t *offset = NULL;
+            char range[48] = "";
+            /* New and replaced entries have no source offset. */
+            if (size && json_object_get(child, "offset")) {
+                snprintf(range, sizeof(range), "%" PRIu64 ":%" PRIu64, node_offset(child, key), size);
+                offset = json_object_get(shared_offsets, range);
+            }
+            if (offset) {
+                if (json_object_set(child, "offset", offset) != 0) die("OOM");
+                continue;
+            }
+            if (size > UINT64_MAX - *pos) die("ASAR data size overflow");
+
             char off_buf[32];
             snprintf(off_buf, sizeof(off_buf), "%" PRIu64, *pos);
-            json_object_set_new(child, "offset", json_string(off_buf));
-            *pos += node_size(child);
+            offset = json_string(off_buf);
+            if (json_object_set_new(child, "offset", offset) != 0) die("OOM");
+            if (*range && json_object_set(shared_offsets, range, offset) != 0) die("OOM");
+            *pos += size;
         }
     }
 }
@@ -978,7 +1003,7 @@ static json_t *find_old_node(json_t *root_header, const char *vpath) {
 
 static void write_entries_data(Archive *old_ar, json_t *node, const char *prefix,
                                const ChangedMap *changed, size_t ch_count,
-                               FILE *out_asar, const char *staged_unpacked) {
+                               FILE *out_asar, const char *staged_unpacked, uint64_t *written) {
     json_t *files = json_object_get(node, "files");
     if (!json_is_object(files)) return;
     const char *key;
@@ -987,13 +1012,23 @@ static void write_entries_data(Archive *old_ar, json_t *node, const char *prefix
         char *vpath;
         if (asprintf(&vpath, "%s%s%s", prefix, prefix[0] ? "/" : "", key) < 0) die("OOM");
         if (json_is_object(json_object_get(child, "files"))) {
-            write_entries_data(old_ar, child, vpath, changed, ch_count, out_asar, staged_unpacked);
+            write_entries_data(old_ar, child, vpath, changed, ch_count, out_asar, staged_unpacked, written);
         } else if (!json_object_get(child, "link")) {
             const ChangedMap *cm = find_changed(changed, ch_count, vpath);
             bool is_unpacked = json_is_true(json_object_get(child, "unpacked"));
             if (is_unpacked && !cm) {
                 free(vpath);
                 continue;
+            }
+            if (!is_unpacked) {
+                uint64_t offset = node_offset(child, vpath);
+                /* Shared data was written by the first entry for this range. */
+                if (offset < *written) {
+                    free(vpath);
+                    continue;
+                }
+                if (offset != *written) die("Unexpected output offset: %s", vpath);
+                *written += node_size(child);
             }
             FILE *target = out_asar;
             char *ext_file = NULL;
@@ -1126,7 +1161,10 @@ static void cmd_add(const char *raw_archive, const char *list_file, const char *
     free(incoming.items);
 
     uint64_t pos = 0;
-    assign_offsets(header, &pos);
+    json_t *shared_offsets = json_object();
+    if (!shared_offsets) die("OOM");
+    assign_offsets(header, &pos, shared_offsets);
+    json_decref(shared_offsets);
 
     char *raw_json = json_dumps(header, JSON_COMPACT);
     if (!raw_json) die("json_dumps failed");
@@ -1165,7 +1203,9 @@ static void cmd_add(const char *raw_archive, const char *list_file, const char *
     size_t pad = payload_size - 4 - json_len;
     for (size_t i = 0; i < pad; i++) fputc(0, out);
 
-    write_entries_data(old_ar, header, "", changed, ch_count, out, staged_companion);
+    uint64_t written = 0;
+    write_entries_data(old_ar, header, "", changed, ch_count, out, staged_companion, &written);
+    if (written != pos) die("Unexpected ASAR data size");
     fflush(out);
     fsync(fileno(out));
     fclose(out);
